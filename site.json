@@ -4,6 +4,7 @@
   "footer": "",
   "order": "newest",
   "showCameraInfo": true,
+  "googleDrive": "",
   "hero": "hero/patels-garage.jpg",
   "heroFocus": "center",
   "smoothScroll": true

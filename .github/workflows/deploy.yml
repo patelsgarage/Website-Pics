@@ -1,14 +1,18 @@
-# Rebuilds and publishes the site every time something is pushed to main
-# (including photos uploaded through the GitHub website).
+# Builds and publishes the site:
+#  - whenever something is pushed to main (including uploads on github.com),
+#  - every 30 minutes, if the photos in Google Drive have changed,
+#  - when you click "Run workflow" on the Actions tab.
 name: Publish site
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
 
 permissions:
-  contents: read
+  contents: write   # only for the keep-alive step at the end of "build"
   pages: write
   id-token: write
 
@@ -19,6 +23,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.seen.outputs.cache-hit != 'true' }}
+      fingerprint: ${{ steps.drive.outputs.fingerprint }}
+    env:
+      GDRIVE_SERVICE_ACCOUNT: ${{ secrets.GDRIVE_SERVICE_ACCOUNT }}
     steps:
       - uses: actions/checkout@v7
 
@@ -30,23 +39,57 @@ jobs:
       - name: Install image tools
         run: pip install -r requirements.txt
 
+      - name: Check Google Drive for changes
+        id: drive
+        run: |
+          fingerprint=$(python build.py --fingerprint)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      # On the 30-minute check, stop here if this exact set of photos is already live.
+      - name: Already published?
+        id: seen
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v6
+        with:
+          path: .published
+          key: published-${{ github.sha }}-${{ steps.drive.outputs.fingerprint }}
+          lookup-only: true
+
       # Keeps resized images between runs so only new photos get processed.
       - name: Restore processed images
+        if: steps.seen.outputs.cache-hit != 'true'
         uses: actions/cache@v6
         with:
           path: .cache
-          key: photos-${{ hashFiles('photos/**', 'hero/**', 'build.py') }}
-          restore-keys: photos-
+          key: images-${{ github.run_id }}
+          restore-keys: images-
 
       - name: Build site
+        if: steps.seen.outputs.cache-hit != 'true'
         run: python build.py
 
       - uses: actions/upload-pages-artifact@v5
+        if: steps.seen.outputs.cache-hit != 'true'
         with:
           path: dist
 
+      # GitHub pauses scheduled runs in repositories with no commits for 60 days.
+      # If nothing has been committed for 50 days, make an empty commit so the
+      # Google Drive check keeps running.
+      - name: Keep the 30-minute check switched on
+        if: github.event_name == 'schedule'
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Keep the scheduled Google Drive check active"
+            git push || echo "Keep-alive commit skipped"
+          fi
+
   deploy:
     needs: build
+    if: needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -54,3 +97,14 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+
+  # Remember what was just published, so the next 30-minute check can skip it.
+  remember:
+    needs: [build, deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - run: mkdir -p .published && date > .published/at
+      - uses: actions/cache/save@v6
+        with:
+          path: .published
+          key: published-${{ github.sha }}-${{ needs.build.outputs.fingerprint }}

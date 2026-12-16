@@ -2,6 +2,8 @@
 
 Each folder in here becomes a tab on the website. The site starts with two folders: **cars** and **memes**.
 
+> Tip: you can keep your photos in a Google Drive folder instead, with no size limits. See "Photos from Google Drive" in the main README.
+
 **To add photos on github.com:** open a folder (for example `cars`), click **Add file → Upload files**, drag your photos in, and click **Commit changes**. The website updates in about two minutes.
 
 ## Organising

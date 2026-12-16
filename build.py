@@ -27,10 +27,12 @@ import os
 import re
 import shutil
 import sys
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import tempfile
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -66,6 +68,7 @@ DEFAULT_CONFIG = {
     "footer": "",
     "order": "newest",        # "newest" or "oldest" first
     "showCameraInfo": True,   # camera, lens and exposure in the photo viewer
+    "googleDrive": "",        # link to a Google Drive folder of photos (see README)
     "hero": "auto",           # "auto", a photo's file name, an image outside photos/ like "hero/garage.jpg", or "none"
     "heroFocus": "center",    # part of the hero photo kept in view on narrow screens: "left", "right", "70% 50%"...
     "smoothScroll": True,     # weighted, smooth mouse-wheel scrolling
@@ -224,6 +227,45 @@ def file_key(path: Path) -> str:
     return h.hexdigest()[:16]
 
 
+@dataclass
+class Source:
+    """One photo, either in the photos/ folder or in Google Drive."""
+    rel: PurePosixPath          # where it sits in the collection, e.g. cars/Track Day/lap.jpg
+    key: str                    # identifies this exact image; names its processed files
+    path: Path | None = None    # local file
+    drive: object = None        # gdrive.DriveFile
+
+    @property
+    def stem(self) -> str:
+        return self.rel.stem
+
+
+def drive_key(d) -> str:
+    # Google's checksum identifies the content, so unchanged photos are never downloaded again.
+    ident = d.md5 or f"{d.id}:{d.modified}:{d.size}"
+    return hashlib.sha1(f"{CACHE_VERSION}|drive|{ident}".encode()).hexdigest()[:16]
+
+
+def fetch(batch: list, tmp: Path, drive) -> dict:
+    """Local path for each photo in the batch, downloading Drive ones. Errors are returned, not raised."""
+    paths: dict = {}
+
+    def get(s):
+        if s.path is not None:
+            return s.key, s.path
+        dest = tmp / f"{s.key}{s.rel.suffix.lower()}"
+        try:
+            drive.download(s.drive, dest)
+            return s.key, dest
+        except Exception as e:  # noqa: BLE001 - reported per photo
+            return s.key, e
+
+    with ThreadPoolExecutor(max_workers=6) as threads:
+        for key, result in threads.map(get, batch):
+            paths[key] = result
+    return paths
+
+
 def slugify(text: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
     return s or "photo"
@@ -269,6 +311,9 @@ def main() -> None:
     ap.add_argument("--photos", default=str(ROOT / "photos"), help="folder of original photos")
     ap.add_argument("--out", default=str(ROOT / "dist"), help="where to write the site")
     ap.add_argument("--cache", default=str(ROOT / ".cache"), help="where processed images are kept between builds")
+    ap.add_argument("--no-drive", action="store_true", help="ignore Google Drive, use only the photos/ folder")
+    ap.add_argument("--fingerprint", action="store_true",
+                    help="print a short code that changes whenever the Google Drive photos change, then stop")
     args = ap.parse_args()
 
     photo_dir, out_dir, cache_dir = Path(args.photos), Path(args.out), Path(args.cache)
@@ -284,38 +329,84 @@ def main() -> None:
     except (FileNotFoundError, json.JSONDecodeError):
         meta = {}
 
-    files = find_photos(photo_dir)
-    heic = [f for f in files if f.suffix.lower() in (".heic", ".heif")]
+    # ----- gather photos: the photos/ folder plus Google Drive ------------ #
+    sources: list[Source] = []
+    if not args.fingerprint:
+        for f in find_photos(photo_dir):
+            sources.append(Source(rel=PurePosixPath(*f.relative_to(photo_dir).parts), key=file_key(f), path=f))
+
+    drive = None
+    drive_link = str(cfg.get("googleDrive") or "").strip()
+    if drive_link and not args.no_drive:
+        secret = os.environ.get("GDRIVE_SERVICE_ACCOUNT", "").strip()
+        if not secret:
+            print('! site.json has a "googleDrive" folder, but the GDRIVE_SERVICE_ACCOUNT key is missing,'
+                  " so Google Drive photos are left out.", file=sys.stderr)
+        else:
+            import gdrive
+            try:
+                drive = gdrive.Drive(secret)
+                listed = drive.list_images(gdrive.folder_id(drive_link), EXTS)
+            except gdrive.DriveError as e:
+                sys.exit(f"Google Drive: {e}")
+            print(f"Google Drive: {len(listed)} photos found.", file=sys.stderr)
+            for d in listed:
+                sources.append(Source(rel=d.rel, key=drive_key(d), drive=d))
+
+    if args.fingerprint:
+        listing = "\n".join(f"{s.rel}|{s.key}" for s in sources) or "none"
+        print(hashlib.sha1(listing.encode()).hexdigest()[:16])
+        return
+
+    heic = [s for s in sources if s.rel.suffix.lower() in (".heic", ".heif")]
     if heic and not HEIF:
         print(f"! {len(heic)} HEIC photo(s) skipped: run `pip install pillow-heif` to include them.")
-        files = [f for f in files if f not in heic]
-
-    keys = {f: file_key(f) for f in files}
+        sources = [s for s in sources if s not in heic]
 
     def cached(k: str) -> bool:
+        if "failed" in meta.get(k, {}):
+            return True  # already known to be unreadable: don't download it again until it changes
         return k in meta and (img_cache / f"{k}-l.webp").exists() and (img_cache / f"{k}-t.webp").exists()
 
-    todo = {}
-    for f, k in keys.items():
-        if not cached(k) and k not in todo.values():
-            todo[f] = k
-    print(f"{len(files)} photos found, {len(files) - len(todo)} already processed, {len(todo)} to process.")
+    todo: dict[str, Source] = {}
+    for s in sources:
+        if not cached(s.key) and s.key not in todo:
+            todo[s.key] = s
+    print(f"{len(sources)} photos found, {len(sources) - len(todo)} already processed, {len(todo)} to process.")
 
-    failed = set()
+    failed: set[str] = set()
     if todo:
-        workers = max(1, min(len(todo), os.cpu_count() or 2))
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            jobs = {pool.submit(process_image, str(f), k, str(img_cache)): f for f, k in todo.items()}
-            for i, job in enumerate(as_completed(jobs), 1):
-                f = jobs[job]
-                rel = f.relative_to(photo_dir)
-                try:
-                    meta[todo[f]] = job.result()
-                    print(f"  [{i}/{len(todo)}] {rel}")
-                except Exception as e:  # unreadable / corrupt file: skip it, keep going
-                    failed.add(f)
-                    reason = "not a readable image" if isinstance(e, UnidentifiedImageError) else e
-                    print(f"! skipped {rel}: {reason}")
+        items = list(todo.values())
+        workers = max(1, min(len(items), os.cpu_count() or 2))
+        done = 0
+        with ProcessPoolExecutor(max_workers=workers) as pool, tempfile.TemporaryDirectory() as tmp:
+            # Work in batches so a big first run never has hundreds of originals on disk at once.
+            batch_size = max(12, workers * 4)
+            for start in range(0, len(items), batch_size):
+                batch = items[start:start + batch_size]
+                paths = fetch(batch, Path(tmp), drive)
+                jobs = {}
+                for s in batch:
+                    got = paths[s.key]
+                    if isinstance(got, Exception):
+                        done += 1
+                        failed.add(s.key)
+                        print(f"! skipped {s.rel}: download failed ({got})")
+                    else:
+                        jobs[pool.submit(process_image, str(got), s.key, str(img_cache))] = s
+                for job in as_completed(jobs):
+                    s = jobs[job]
+                    done += 1
+                    try:
+                        meta[s.key] = job.result()
+                        print(f"  [{done}/{len(items)}] {s.rel}")
+                    except Exception as e:  # unreadable / corrupt file: skip it, keep going
+                        failed.add(s.key)
+                        reason = "not a readable image" if isinstance(e, UnidentifiedImageError) else str(e)
+                        meta[s.key] = {"failed": reason}
+                for s in batch:
+                    if s.drive is not None and not isinstance(paths[s.key], Exception):
+                        paths[s.key].unlink(missing_ok=True)
 
     # ----- organise into folders (tabs) and albums ----------------------- #
     def pretty(name: str) -> str:
@@ -323,29 +414,28 @@ def main() -> None:
         return name[:1].upper() + name[1:] if name.islower() else name
 
     used_ids: set[str] = set()
-    sources: dict[str, tuple[Path, str]] = {}
+    by_id: dict[str, Source] = {}
     folders_found: dict[str, dict[str, list]] = {}
-    for f in files:
-        k = keys[f]
-        if f in failed or k not in meta:
+    for src in sources:
+        k = src.key
+        if k in failed or k not in meta or "failed" in meta[k]:
             continue
         m = meta[k]
-        rel = f.relative_to(photo_dir)
-        parts = list(rel.parts[:-1])
+        parts = list(src.rel.parts[:-1])
         folder = parts[0] if parts else ""          # "" = loose in photos/
         album = " / ".join(pretty(x) for x in parts[1:]) or None
-        date = m.get("taken") or date_from_name(f.stem)
+        date = m.get("taken") or date_from_name(src.stem)
 
-        pid = slugify(f.stem)
+        pid = slugify(src.stem)
         base, n = pid, 2
         while pid in used_ids:
             pid, n = f"{base}-{n}", n + 1
         used_ids.add(pid)
-        sources[pid] = (f, k)
+        by_id[pid] = src
 
         photo = {
             "id": pid,
-            "name": f.stem,
+            "name": src.stem,
             "src": f"img/{k}-l.webp",
             "thumb": f"img/{k}-t.webp",
             "w": m["w"],
@@ -420,8 +510,8 @@ def main() -> None:
         else:
             want = choice.lower().replace("\\", "/").strip("/")
             for p in ordered:
-                f = sources[p["id"]][0]
-                names = {str(f.relative_to(photo_dir)).replace(os.sep, "/").lower(), f.name.lower(), f.stem.lower()}
+                src = by_id[p["id"]]
+                names = {str(src.rel).lower(), src.rel.name.lower(), src.stem.lower()}
                 if want in names:
                     hero = p
                     break
@@ -429,10 +519,14 @@ def main() -> None:
                 print(f'! site.json "hero": no photo called "{choice}", using the newest one instead.')
                 hero = next((p for p in ordered if p["w"] / p["h"] >= 1.25), ordered[0])
     if hero and not hero_file:
-        f, k = sources[hero["id"]]
-        hero_file = img_cache / f"{k}-h.webp"
+        src = by_id[hero["id"]]
+        hero_file = img_cache / f"{src.key}-h.webp"
         if not hero_file.exists():
-            make_hero(str(f), hero_file)
+            with tempfile.TemporaryDirectory() as tmp:
+                got = fetch([src], Path(tmp), drive)[src.key]
+                if isinstance(got, Exception):
+                    sys.exit(f"Couldn't download the opening photo {src.rel}: {got}")
+                make_hero(str(got), hero_file)
 
     # ----- write dist/ ---------------------------------------------------- #
     if out_dir.exists():
@@ -486,7 +580,7 @@ def main() -> None:
     (out_dir / "index.html").write_text(page, encoding="utf-8")
 
     # ----- tidy the cache: forget photos that were deleted ---------------- #
-    live = set(keys.values()) | ({hero_key} if hero_key else set())
+    live = {src.key for src in sources} | ({hero_key} if hero_key else set())
     meta = {k: v for k, v in meta.items() if k in live}
     meta_path.write_text(json.dumps(meta))
     for f in img_cache.glob("*.webp"):
@@ -495,8 +589,9 @@ def main() -> None:
 
     summary = ", ".join(f"{x['label']}: {x['count']}" for x in out_sections) or "no photos yet"
     print(f"Built {out_dir} with {total} photos ({summary}).")
-    if failed:
-        print(f"! {len(failed)} photo(s) could not be read and were left out.")
+    unreadable = [src for src in sources if "failed" in meta.get(src.key, {})]
+    for src in unreadable:
+        print(f"! left out {src.rel}: {meta[src.key]['failed']}")
 
 
 if __name__ == "__main__":
