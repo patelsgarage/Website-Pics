@@ -1,13 +1,13 @@
 # Photo site
 
-A photo gallery that runs on GitHub Pages. Add photos to the `photos/` folder and GitHub resizes them, sorts them by year and publishes the site on your own domain.
+A photo gallery that runs on GitHub Pages. Add photos to the `photos/` folder and GitHub resizes them, sorts them into tabs by folder and publishes the site on your own domain.
 
 - Opens on a full-screen photo: it zooms gently into view, your title rises in letter by letter, and both drift as you scroll
-- Photos are grouped by year, with an optional album folder inside each year, and rise into place as you scroll
+- Each folder in `photos/` becomes a tab (the site starts with **cars** and **memes**); folders inside those become albums. Photos rise into place as you scroll
 - Click any photo and it grows out of the grid into a full-screen viewer: arrow keys or swipe to move, Esc or pull down to close
 - Smooth, weighted scrolling with a mouse or trackpad
 - All motion turns off for visitors whose device is set to reduce motion
-- Every year and every photo has its own link you can share (`yoursite.com/#2024`, `yoursite.com/#2024/beach`)
+- Every tab and every photo has its own link you can share (`yoursite.com/#cars`, `yoursite.com/#cars/miata`)
 - Location (GPS) data is removed from the published copies; camera and lens details are kept for the viewer
 - Light and dark mode follow the visitor's device
 
@@ -48,9 +48,9 @@ In the repository click **Add file → Create new file**. Type `.github/workflow
 
 ## Adding photos
 
-See [`photos/README.md`](photos/README.md); GitHub also shows those instructions when you open the `photos` folder. In short: upload into `photos/2025/` (or just `photos/` and the date the photo was taken decides the year), commit, and the site updates in about two minutes. To remove a photo, delete it from the folder.
+See [`photos/README.md`](photos/README.md); GitHub also shows those instructions when you open the `photos` folder. In short: open a folder such as `photos/cars`, upload, commit, and the site updates in about two minutes. To remove a photo, delete it from the folder.
 
-The year comes from, in order: a year folder (`photos/2024/...`), the date the camera saved in the photo, a date in the file name (`PXL_20240512_...`). Photos with none of these go under **Undated**. Any other folder name becomes an album.
+Each folder directly inside `photos/` is a tab, listed A–Z; a folder inside it (`photos/cars/Track Day/`) is an album within that tab. Photos not in any folder go under a tab called **Other**. Within a tab, photos are sorted by the date the camera saved in them (or a date in the file name, like `PXL_20240512_...`).
 
 ## Settings
 
@@ -71,7 +71,7 @@ Edit `site.json` (you can do it on github.com with the pencil icon):
 
 - `order`: `"newest"` or `"oldest"` first.
 - `showCameraInfo`: show camera, lens and exposure under each photo in the viewer.
-- `hero`: the full-screen photo at the top. `"auto"` uses your newest wide photo; put a file name (like `"miata-sunset.jpg"`) to choose one, or `"none"` for a plain title instead.
+- `hero`: the full-screen photo at the top. `"auto"` uses the newest wide photo from your first tab (Cars); put a file name (like `"miata-sunset.jpg"`) to choose one, or `"none"` for a plain title instead.
 - `heroFocus`: on phones the hero photo is cropped to a tall shape; this sets which part stays in view. `"center"`, `"left"`, `"right"`, or a position like `"70% 50%"` (70% across, halfway down).
 - `smoothScroll`: weighted, smooth mouse-wheel scrolling. Set to `false` for the browser's normal scrolling. Phones always use their own scrolling.
 
@@ -95,6 +95,6 @@ open dist/index.html
 ## How it works
 
 - `photos/`: your original photos
-- `build.py`: makes the resized copies and works out years and albums
+- `build.py`: makes the resized copies and works out tabs and albums
 - `site/`: the page template, styles, animations and viewer script (`site/vendor/` holds Lenis, the smooth-scrolling library, MIT licence)
 - `.github/workflows/deploy.yml`: runs `build.py` on every push and publishes `dist/` to GitHub Pages. Resized images are cached between runs, so only new photos are processed.

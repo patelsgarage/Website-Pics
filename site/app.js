@@ -3,11 +3,11 @@
 
   var data = JSON.parse(document.getElementById("photo-data").textContent);
   var root = document.documentElement;
-  var nav = document.getElementById("years");
+  var nav = document.getElementById("tabs");
   var gallery = document.getElementById("gallery");
   var masthead = document.querySelector(".masthead");
   var hero = document.querySelector(".masthead.is-hero");
-  var byKey = new Map(data.years.map(function (y) { return [y.key, y]; }));
+  var byKey = new Map(data.sections.map(function (sec) { return [sec.key, sec]; }));
 
   // The "motion" class is set in <head>; it's missing when the visitor's
   // device asks for reduced motion, and then nothing below animates.
@@ -15,7 +15,7 @@
   var EASE_OUT = "cubic-bezier(0.16, 1, 0.3, 1)";
   var EASE_IN_OUT = "cubic-bezier(0.65, 0, 0.35, 1)";
 
-  var view = null;      // "all", a year like "2024", or "undated"
+  var view = null;      // "all", or a folder key like "cars"
   var visible = [];     // photos on screen, in display order (for prev/next)
   var lenis = null;     // smooth scrolling, once loaded
 
@@ -93,7 +93,7 @@
     document.head.appendChild(s);
   }
 
-  // ----- URL hash: "#2024" shows a year, "#2024/photo-id" opens a photo ----- //
+  // ----- URL hash: "#cars" shows a folder, "#cars/photo-id" opens a photo ----- //
   function parseHash() {
     var raw = "";
     try { raw = decodeURIComponent(location.hash.slice(1)); } catch (e) { raw = ""; }
@@ -197,17 +197,17 @@
     node.style.transition = "";
   }
 
-  // ----- Year navigation ---------------------------------------------------- //
+  // ----- Folder tabs ---------------------------------------------------------- //
   function renderNav() {
-    if (data.years.length < 2) return;
+    if (data.sections.length < 2) return;
     var list = el("ul");
-    [{ key: "all", label: "All", count: data.total }].concat(data.years).forEach(function (y) {
+    [{ key: "all", label: "All", count: data.total }].concat(data.sections).forEach(function (sec) {
       var li = el("li");
       var a = el("a");
-      a.href = viewHref(y.key);
-      a.dataset.key = y.key;
-      a.appendChild(el("span", null, y.label));
-      a.appendChild(el("small", null, String(y.count)));
+      a.href = viewHref(sec.key);
+      a.dataset.key = sec.key;
+      a.appendChild(el("span", null, sec.label));
+      a.appendChild(el("small", null, String(sec.count)));
       li.appendChild(a);
       list.appendChild(li);
     });
@@ -263,35 +263,35 @@
     if (!data.total) {
       var empty = el("div", "empty");
       empty.appendChild(el("strong", null, "No photos yet"));
-      empty.appendChild(document.createTextNode("Add pictures to the "));
+      empty.appendChild(document.createTextNode("Add pictures to a folder inside "));
       empty.appendChild(el("code", null, "photos/"));
-      empty.appendChild(document.createTextNode(" folder of your GitHub repository. They show up here a minute or two after you commit."));
+      empty.appendChild(document.createTextNode(" in your GitHub repository (like photos/cars). They show up here a minute or two after you commit."));
       gallery.appendChild(empty);
       return;
     }
 
-    var years = view === "all" ? data.years : [byKey.get(view)];
+    var sections = view === "all" ? data.sections : [byKey.get(view)];
     var frag = document.createDocumentFragment();
 
-    years.forEach(function (y) {
-      var section = el("section", "year");
-      section.setAttribute("aria-label", y.label);
+    sections.forEach(function (sec) {
+      var section = el("section", "section");
+      section.setAttribute("aria-label", sec.label);
 
-      var head = el("div", "year-head");
-      var h2 = el("h2", "year-title");
-      if (view === "all" && data.years.length > 1) {
-        var link = el("a", null, y.label);
-        link.href = viewHref(y.key);
+      var head = el("div", "section-head");
+      var h2 = el("h2", "section-title");
+      if (view === "all" && data.sections.length > 1) {
+        var link = el("a", null, sec.label);
+        link.href = viewHref(sec.key);
         h2.appendChild(link);
       } else {
-        h2.textContent = y.label;
+        h2.textContent = sec.label;
       }
       head.appendChild(h2);
-      head.appendChild(el("span", "count", plural(y.count)));
+      head.appendChild(el("span", "count", plural(sec.count)));
       section.appendChild(head);
       reveal(head);
 
-      y.albums.forEach(function (g) {
+      sec.albums.forEach(function (g) {
         if (g.name) {
           var ah = el("div", "album-head");
           ah.appendChild(el("h3", "album-title", g.name));
@@ -302,7 +302,7 @@
         var grid = el("div", "grid");
         g.photos.forEach(function (p) {
           p.album = g.name;
-          p.yearLabel = y.label;
+          p.sectionLabel = sec.label;
           grid.appendChild(tile(p));
           visible.push(p);
         });
@@ -313,7 +313,7 @@
     gallery.appendChild(frag);
   }
 
-  // Switching years: the old grid sinks away, the new one rises in.
+  // Switching folders: the old grid sinks away, the new one rises in.
   var switchToken = 0;
   function setView(v, initial, done) {
     view = v;
@@ -387,8 +387,8 @@
     var token = ++lb.token;
 
     // Caption first: its height decides how much room the photo gets.
-    var title = [p.album || (view === "all" ? p.yearLabel : ""), formatDate(p.date)].filter(Boolean).join("  ·  ");
-    lb.title.textContent = title || p.yearLabel;
+    var title = [p.album || (view === "all" ? p.sectionLabel : ""), formatDate(p.date)].filter(Boolean).join("  ·  ");
+    lb.title.textContent = title || p.sectionLabel;
     lb.camera.textContent = p.camera || "";
     lb.counter.textContent = (lb.index + 1) + " / " + visible.length;
     var single = visible.length < 2;
@@ -658,7 +658,7 @@
       var top = galleryTop();
       var home = location.hash === "" || location.hash === "#";
       if (initial) {
-        // A link straight to a year skips past the opening photo.
+        // A link straight to a folder skips past the opening photo.
         if (hero && target.view !== "all") scrollToY(top, true);
       } else if (!target.photo && !home) {
         if (window.scrollY > top) scrollToY(top, true);  // content above was replaced: jump

@@ -2,20 +2,20 @@
 """Build the photo site.
 
 Reads every image under photos/, makes a web-sized copy and a thumbnail of
-each, works out which year it belongs to, and writes the finished site to
-dist/.  GitHub Actions runs this on every push; you can also run it locally:
+each, groups them by folder, and writes the finished site to dist/.
+GitHub Actions runs this on every push; you can also run it locally:
 
     pip install -r requirements.txt
     python3 build.py
     open dist/index.html
 
-How the year is chosen, in order:
-  1. a 4-digit folder name in the path      photos/2024/beach.jpg
-  2. the date the camera saved in the photo  (EXIF "date taken")
-  3. a date in the file name                 IMG_20240512_101500.jpg
-  4. otherwise the photo goes under "Undated"
+How photos are grouped:
+  photos/cars/miata.jpg            -> the "Cars" tab
+  photos/cars/Track Day/lap.jpg    -> the "Cars" tab, in an album called "Track Day"
+  photos/beach.jpg (no folder)     -> the "Other" tab
 
-Any other folder becomes an album:          photos/2024/Tokyo/img.jpg
+Inside each folder, photos are sorted by the date the camera saved in them
+(or a date in the file name, like IMG_20240512_101500.jpg).
 """
 from __future__ import annotations
 
@@ -66,12 +66,11 @@ DEFAULT_CONFIG = {
     "footer": "",
     "order": "newest",        # "newest" or "oldest" first
     "showCameraInfo": True,   # camera, lens and exposure in the photo viewer
-    "hero": "auto",           # "auto", a photo's file name, or "none"
+    "hero": "auto",           # "auto", a photo's file name, an image outside photos/ like "hero/garage.jpg", or "none"
     "heroFocus": "center",    # part of the hero photo kept in view on narrow screens: "left", "right", "70% 50%"...
     "smoothScroll": True,     # weighted, smooth mouse-wheel scrolling
 }
 
-YEAR_RE = re.compile(r"^(18|19|20)\d{2}$")
 NAME_DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
 
 
@@ -318,25 +317,24 @@ def main() -> None:
                     reason = "not a readable image" if isinstance(e, UnidentifiedImageError) else e
                     print(f"! skipped {rel}: {reason}")
 
-    # ----- organise into years and albums -------------------------------- #
+    # ----- organise into folders (tabs) and albums ----------------------- #
+    def pretty(name: str) -> str:
+        name = name.replace("_", " ").strip()
+        return name[:1].upper() + name[1:] if name.islower() else name
+
     used_ids: set[str] = set()
     sources: dict[str, tuple[Path, str]] = {}
-    years: dict[str, dict[str, list]] = {}
+    folders_found: dict[str, dict[str, list]] = {}
     for f in files:
         k = keys[f]
         if f in failed or k not in meta:
             continue
         m = meta[k]
         rel = f.relative_to(photo_dir)
-        folders = list(rel.parts[:-1])
-
-        year = next((p for p in folders if YEAR_RE.match(p)), None)
-        album_parts = [p for p in folders if p != year]
-        album = " / ".join(p.replace("_", " ") for p in album_parts) or None
+        parts = list(rel.parts[:-1])
+        folder = parts[0] if parts else ""          # "" = loose in photos/
+        album = " / ".join(pretty(x) for x in parts[1:]) or None
         date = m.get("taken") or date_from_name(f.stem)
-        if year is None and date:
-            year = date[:4]
-        year = year or "undated"
 
         pid = slugify(f.stem)
         base, n = pid, 2
@@ -357,7 +355,7 @@ def main() -> None:
         }
         if cfg.get("showCameraInfo") and m.get("camera"):
             photo["camera"] = m["camera"]
-        years.setdefault(year, {}).setdefault(album or "", []).append(photo)
+        folders_found.setdefault(folder, {}).setdefault(album or "", []).append(photo)
 
     def sort_photos(photos):
         # dated photos in the chosen order, then undated ones by file name
@@ -365,12 +363,11 @@ def main() -> None:
         undated = sorted((p for p in photos if not p["date"]), key=lambda p: p["name"].lower())
         return dated + undated
 
-    out_years = []
-    year_keys = sorted((y for y in years if y != "undated"), reverse=newest_first)
-    if "undated" in years:
-        year_keys.append("undated")
-    for y in year_keys:
-        albums = years[y]
+    out_sections = []
+    used_keys = {"all"}
+    # folders A-Z, loose photos ("Other") last
+    for folder in sorted((x for x in folders_found if x), key=str.lower) + ([""] if "" in folders_found else []):
+        albums = folders_found[folder]
         groups = []
         if "" in albums:
             groups.append({"name": None, "photos": sort_photos(albums[""])})
@@ -381,26 +378,44 @@ def main() -> None:
                 dates = [p["date"] for p in ps if p["date"]]
                 anchor = (max(dates) if newest_first else min(dates)) if dates else None
                 named.append((anchor, name, ps))
-        dated_albums = sorted((a for a in named if a[0]), key=lambda a: a[0], reverse=newest_first)
-        undated_albums = sorted((a for a in named if not a[0]), key=lambda a: a[1].lower())
+        dated_albums = sorted((x for x in named if x[0]), key=lambda x: x[0], reverse=newest_first)
+        undated_albums = sorted((x for x in named if not x[0]), key=lambda x: x[1].lower())
         groups += [{"name": n, "photos": ps} for _, n, ps in dated_albums + undated_albums]
-        out_years.append({
-            "key": y,
-            "label": "Undated" if y == "undated" else y,
+
+        label = pretty(folder) if folder else "Other"
+        key, base, n = slugify(label), slugify(label), 2
+        while key in used_keys:
+            key, n = f"{base}-{n}", n + 1
+        used_keys.add(key)
+        out_sections.append({
+            "key": key,
+            "label": label,
             "count": sum(len(g["photos"]) for g in groups),
             "albums": groups,
         })
 
-    total = sum(y["count"] for y in out_years)
-    ordered = [p for y in out_years for g in y["albums"] for p in g["photos"]]
+    total = sum(x["count"] for x in out_sections)
+    ordered = [p for x in out_sections for g in x["albums"] for p in g["photos"]]
 
     # ----- the full-screen photo at the top of the page ------------------- #
     hero = None
+    hero_file = None
+    hero_key = None
     choice = cfg.get("hero", "auto")
     choice = "none" if choice is False or choice is None else str(choice).strip()
-    if ordered and choice.lower() not in ("none", "off", "false", ""):
+    outside = ROOT / choice if choice.lower() not in ("auto", "none", "off", "false", "") else None
+    if outside and outside.is_file() and photo_dir.resolve() not in outside.resolve().parents:
+        # An image kept outside photos/ (e.g. hero/garage.jpg): shown only at the top, not in a tab.
+        hero_key = file_key(outside)
+        hero_file = img_cache / f"{hero_key}-h.webp"
+        if not hero_file.exists():
+            make_hero(str(outside), hero_file)
+        with Image.open(hero_file) as im:
+            r, g, b = im.convert("RGB").resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))[:3]
+            hero = {"w": im.width, "h": im.height, "color": f"#{r:02x}{g:02x}{b:02x}"}
+    elif ordered and choice.lower() not in ("none", "off", "false", ""):
         if choice.lower() == "auto":
-            # newest landscape photo, else the newest photo of any shape
+            # newest wide photo from the first folder (e.g. Cars), else any photo
             hero = next((p for p in ordered if p["w"] / p["h"] >= 1.25), ordered[0])
         else:
             want = choice.lower().replace("\\", "/").strip("/")
@@ -413,8 +428,7 @@ def main() -> None:
             if hero is None:
                 print(f'! site.json "hero": no photo called "{choice}", using the newest one instead.')
                 hero = next((p for p in ordered if p["w"] / p["h"] >= 1.25), ordered[0])
-    hero_file = None
-    if hero:
+    if hero and not hero_file:
         f, k = sources[hero["id"]]
         hero_file = img_cache / f"{k}-h.webp"
         if not hero_file.exists():
@@ -425,8 +439,8 @@ def main() -> None:
         shutil.rmtree(out_dir)
     shutil.copytree(ROOT / "site", out_dir)
     (out_dir / "img").mkdir(exist_ok=True)
-    for y in out_years:
-        for g in y["albums"]:
+    for x in out_sections:
+        for g in x["albums"]:
             for p in g["photos"]:
                 for rel in (p["src"], p["thumb"]):
                     shutil.copy2(img_cache / Path(rel).name, out_dir / rel)
@@ -438,7 +452,7 @@ def main() -> None:
     footer = str(cfg.get("footer") or f"© {datetime.now().year} {title}")
     data = {
         "title": title,
-        "years": out_years,
+        "sections": out_sections,
         "total": total,
         "smoothScroll": bool(cfg.get("smoothScroll", True)),
     }
@@ -452,11 +466,7 @@ def main() -> None:
             f'width="{hero["w"]}" height="{hero["h"]}" style="object-position:{focus}"></div>'
         )
         preload = f'<link rel="preload" as="image" href="{src}" fetchpriority="high">'
-        years_num = sorted(int(y["key"]) for y in out_years if y["key"].isdigit())
-        span = ""
-        if years_num:
-            span = str(years_num[0]) if years_num[0] == years_num[-1] else f"{years_num[0]}\u2013{years_num[-1]}"
-        hero_meta = " \u00b7 ".join(x for x in (f"{total} photo{'s' if total != 1 else ''}", span) if x)
+        hero_meta = f"{total} photo{'s' if total != 1 else ''}" if total else ""
         masthead_class = f' is-hero" style="--hero-color:{hero["color"]}'
     else:
         hero_media = preload = hero_meta = masthead_class = ""
@@ -466,7 +476,7 @@ def main() -> None:
         page.replace("{{title}}", html.escape(title))
         .replace("{{tagline}}", html.escape(tagline))
         .replace("{{footer}}", html.escape(footer))
-        .replace("{{description}}", html.escape(tagline or f"{title} — photos by year"))
+        .replace("{{description}}", html.escape(tagline or f"{title} — photo gallery"))
         .replace("{{masthead_class}}", masthead_class)
         .replace("{{hero_media}}", hero_media)
         .replace("{{hero_meta}}", html.escape(hero_meta))
@@ -476,14 +486,14 @@ def main() -> None:
     (out_dir / "index.html").write_text(page, encoding="utf-8")
 
     # ----- tidy the cache: forget photos that were deleted ---------------- #
-    live = set(keys.values())
+    live = set(keys.values()) | ({hero_key} if hero_key else set())
     meta = {k: v for k, v in meta.items() if k in live}
     meta_path.write_text(json.dumps(meta))
     for f in img_cache.glob("*.webp"):
         if f.name.split("-")[0] not in live or (f.name.endswith("-h.webp") and f != hero_file):
             f.unlink()
 
-    summary = ", ".join(f"{y['label']}: {y['count']}" for y in out_years) or "no photos yet"
+    summary = ", ".join(f"{x['label']}: {x['count']}" for x in out_sections) or "no photos yet"
     print(f"Built {out_dir} with {total} photos ({summary}).")
     if failed:
         print(f"! {len(failed)} photo(s) could not be read and were left out.")

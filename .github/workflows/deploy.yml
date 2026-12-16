@@ -35,7 +35,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .cache
-          key: photos-${{ hashFiles('photos/**', 'build.py') }}
+          key: photos-${{ hashFiles('photos/**', 'hero/**', 'build.py') }}
           restore-keys: photos-
 
       - name: Build site

@@ -4,7 +4,7 @@
   "footer": "",
   "order": "newest",
   "showCameraInfo": true,
-  "hero": "auto",
+  "hero": "hero/patels-garage.jpg",
   "heroFocus": "center",
   "smoothScroll": true
 }

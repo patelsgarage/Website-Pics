@@ -114,7 +114,7 @@ a { color: inherit; }
   position: absolute;
   inset: 0;
   background:
-    linear-gradient(to top, rgba(0, 0, 0, 0.66) 0%, rgba(0, 0, 0, 0.22) 42%, rgba(0, 0, 0, 0) 68%),
+    linear-gradient(to top, rgba(0, 0, 0, 0.74) 0%, rgba(0, 0, 0, 0.3) 45%, rgba(0, 0, 0, 0) 72%),
     linear-gradient(to bottom, rgba(0, 0, 0, 0.28), rgba(0, 0, 0, 0) 22%);
 }
 
@@ -125,6 +125,7 @@ a { color: inherit; }
 }
 
 .is-hero .site-title {
+  padding-bottom: 0.1em; /* room for letter tails before the line below */
   font-size: clamp(3.1rem, 11vw, 9rem);
   line-height: 0.9;
   letter-spacing: -0.035em;
@@ -138,7 +139,7 @@ a { color: inherit; }
 
 .is-hero .hero-meta {
   display: block;
-  margin: 1.3rem 0 0;
+  margin: 1.4rem 0 0;
   color: rgba(255, 255, 255, 0.72);
   font-size: 0.74rem;
   font-variant-numeric: tabular-nums;
@@ -179,8 +180,8 @@ a { color: inherit; }
 .split-word {
   display: inline-block;
   overflow: hidden;
-  padding-bottom: 0.1em;
-  margin-bottom: -0.1em;
+  padding-bottom: 0.26em; /* tall enough that letter tails (g, y, p) aren't cut off */
+  margin-bottom: -0.26em;
   vertical-align: top;
 }
 
@@ -230,8 +231,8 @@ a { color: inherit; }
   25% { transform: translateY(3px); }
 }
 
-/* ---------- Year navigation ---------- */
-.years {
+/* ---------- Folder tabs ---------- */
+.tabs {
   position: sticky;
   top: 0;
   z-index: 10;
@@ -241,7 +242,7 @@ a { color: inherit; }
   border-bottom: 1px solid var(--line);
 }
 
-.years ul {
+.tabs ul {
   display: flex;
   gap: clamp(18px, 2.6vw, 30px);
   margin: 0;
@@ -251,9 +252,9 @@ a { color: inherit; }
   scrollbar-width: none;
 }
 
-.years ul::-webkit-scrollbar { display: none; }
+.tabs ul::-webkit-scrollbar { display: none; }
 
-.years a {
+.tabs a {
   display: flex;
   align-items: baseline;
   gap: 5px;
@@ -268,21 +269,21 @@ a { color: inherit; }
   transition: color 0.15s ease, border-color 0.15s ease;
 }
 
-.years a:hover { color: var(--fg); }
+.tabs a:hover { color: var(--fg); }
 
-.years a[aria-current="page"] {
+.tabs a[aria-current="page"] {
   color: var(--fg);
   border-bottom-color: var(--fg);
 }
 
-.years small {
+.tabs small {
   font-size: 0.72rem;
   opacity: 0.75;
 }
 
-.years a:focus-visible,
+.tabs a:focus-visible,
 .tile:focus-visible,
-.year-title a:focus-visible,
+.section-title a:focus-visible,
 .site-title a:focus-visible {
   outline: 2px solid var(--fg);
   outline-offset: 3px;
@@ -294,18 +295,18 @@ a { color: inherit; }
   scroll-margin-top: var(--nav-h);
 }
 
-.year + .year { margin-top: clamp(56px, 8vw, 96px); }
+.section + .section { margin-top: clamp(56px, 8vw, 96px); }
 
-.year-head,
+.section-head,
 .album-head {
   display: flex;
   align-items: baseline;
   gap: 12px;
 }
 
-.year-head { margin: 0 0 20px; }
+.section-head { margin: 0 0 20px; }
 
-.year-title {
+.section-title {
   margin: 0;
   font-family: var(--serif);
   font-weight: 400;
@@ -315,16 +316,16 @@ a { color: inherit; }
   font-variant-numeric: lining-nums;
 }
 
-.year-title a { text-decoration: none; }
+.section-title a { text-decoration: none; }
 
-.year-title a:hover {
+.section-title a:hover {
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 0.14em;
 }
 
 .album-head { margin: 36px 0 12px; }
-.year-head + .album-head { margin-top: 0; }
+.section-head + .album-head { margin-top: 0; }
 
 .album-title {
   margin: 0;
