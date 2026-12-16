@@ -68,7 +68,7 @@ DEFAULT_CONFIG = {
     "footer": "",
     "order": "newest",        # "newest" or "oldest" first
     "showCameraInfo": True,   # camera, lens and exposure in the photo viewer
-    "googleDrive": "",        # link to a Google Drive folder of photos (see README)
+    "googleDrive": "",        # Google Drive folder link (better: the GDRIVE_FOLDER secret; see README)
     "hero": "auto",           # "auto", a photo's file name, an image outside photos/ like "hero/garage.jpg", or "none"
     "heroFocus": "center",    # part of the hero photo kept in view on narrow screens: "left", "right", "70% 50%"...
     "smoothScroll": True,     # weighted, smooth mouse-wheel scrolling
@@ -336,16 +336,18 @@ def main() -> None:
             sources.append(Source(rel=PurePosixPath(*f.relative_to(photo_dir).parts), key=file_key(f), path=f))
 
     drive = None
-    drive_link = str(cfg.get("googleDrive") or "").strip()
+    # The folder link is best kept in the GDRIVE_FOLDER secret, so it isn't visible in the public repository.
+    drive_link = (os.environ.get("GDRIVE_FOLDER") or str(cfg.get("googleDrive") or "")).strip()
     if drive_link and not args.no_drive:
-        secret = os.environ.get("GDRIVE_SERVICE_ACCOUNT", "").strip()
-        if not secret:
-            print('! site.json has a "googleDrive" folder, but the GDRIVE_SERVICE_ACCOUNT key is missing,'
+        api_key = os.environ.get("GDRIVE_API_KEY", "").strip()
+        account = os.environ.get("GDRIVE_SERVICE_ACCOUNT", "").strip()
+        if not (api_key or account):
+            print("! A Google Drive folder is set, but there's no GDRIVE_API_KEY secret,"
                   " so Google Drive photos are left out.", file=sys.stderr)
         else:
             import gdrive
             try:
-                drive = gdrive.Drive(secret)
+                drive = gdrive.Drive(api_key=api_key or None, service_account_json=account or None)
                 listed = drive.list_images(gdrive.folder_id(drive_link), EXTS)
             except gdrive.DriveError as e:
                 sys.exit(f"Google Drive: {e}")

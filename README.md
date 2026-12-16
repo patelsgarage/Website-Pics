@@ -50,7 +50,7 @@ In the repository click **Add file → Create new file**. Type `.github/workflow
 
 There are two places photos can come from, and the site shows both together:
 
-- **A Google Drive folder (recommended).** Drop photos into its subfolders from your phone or computer; within 30 minutes the site picks them up. Any size works, and the originals never go into GitHub. Needs the one-time setup in [Photos from Google Drive](#photos-from-google-drive).
+- **A Google Drive folder (recommended).** Drop photos into its subfolders from your phone or computer; within 30 minutes the site picks them up. Any size works, and the originals never go into GitHub. Needs the 5-minute setup in [Photos from Google Drive](#photos-from-google-drive).
 - **The `photos/` folder in this repository.** Open a folder such as `photos/cars` on github.com, upload, and commit; the site updates in about two minutes. See [`photos/README.md`](photos/README.md). Limited to 25 MB per file, and the repository gets slow past 1–2 GB.
 
 To remove a photo, delete it from wherever it is.
@@ -59,29 +59,32 @@ Each folder directly inside `photos/` is a tab, listed A–Z; a folder inside it
 
 ## Photos from Google Drive
 
-GitHub reads your Drive folder through a Google **service account**: a robot Google account that you share the folder with. Your folder stays private; nothing is shared with "anyone with the link". Setting it up takes about ten minutes, once.
+Give GitHub a link to one parent folder in Google Drive. Every folder inside it becomes a tab (for example `cars` and `memes`), folders inside those become albums, and photos loose in the parent folder go under **Other**. GitHub checks the folder every 30 minutes and only downloads photos that are new or changed. To publish straight away: **Actions** tab → **Publish site** → **Run workflow**.
 
-**1. Make the robot account (Google Cloud, free).**
-1. Go to [console.cloud.google.com](https://console.cloud.google.com) and sign in with any Google account.
-2. Click the project picker at the top, then **New project**. Name it (for example `patels-garage-site`) and click **Create**. Make sure it's selected at the top afterwards.
+One-time setup, about 5 minutes:
+
+**1. Share the folder by link.**
+In Google Drive, right-click your parent folder → **Share** → under **General access** choose **Anyone with the link** (Viewer) → **Copy link**.
+
+**2. Get a free Google API key.** Google requires one for programs to read a folder's contents.
+1. Go to [console.cloud.google.com](https://console.cloud.google.com) and sign in.
+2. Click the project picker at the top → **New project** → name it (for example `patels-garage-site`) → **Create**. Make sure it's selected at the top.
 3. In the search bar, type **Google Drive API**, open it, and click **Enable**.
-4. Open the menu (☰) → **IAM & Admin** → **Service accounts** → **+ Create service account**. Name it `website`, click **Create and continue**, skip the optional steps, and click **Done**.
-5. Click the new account, open the **Keys** tab → **Add key** → **Create new key** → **JSON** → **Create**. A `.json` file downloads; keep it private.
-6. Copy the account's email address. It looks like `website@patels-garage-site.iam.gserviceaccount.com`.
+4. Go to **APIs & Services → Credentials → + Create credentials → API key**, and copy the key.
+5. Recommended: click the key's name, under **API restrictions** choose **Restrict key**, tick **Google Drive API**, and **Save**.
 
-**2. Share your Drive folder with it.**
-1. In Google Drive, make a folder for the website, with a subfolder for each tab (for example `cars` and `memes`).
-2. Right-click the website folder → **Share**, paste the robot's email, leave it as **Viewer**, untick **Notify people**, and click **Share**.
-3. Click **Share** → **Copy link** to copy the folder's link.
+**3. Add both to GitHub (as the repository owner).**
+In this repository go to **Settings → Secrets and variables → Actions** and click **New repository secret** twice:
+- Name `GDRIVE_FOLDER`, secret: the folder link from step 1.
+- Name `GDRIVE_API_KEY`, secret: the key from step 2.
 
-**3. Connect GitHub (as the repository owner).**
-1. In this repository, go to **Settings → Secrets and variables → Actions → New repository secret**.
-2. Name: `GDRIVE_SERVICE_ACCOUNT`. Secret: open the downloaded `.json` file in TextEdit or Notepad, copy everything, and paste it. Click **Add secret**.
-3. Edit `site.json` and paste the folder link into `"googleDrive"`, for example `"googleDrive": "https://drive.google.com/drive/folders/1AbC..."`.
+Secrets stay hidden, so the folder link isn't visible to people reading this public repository. Still, anyone who *does* get the link can open the folder and download your full-size originals, including any location data in them, so only share it with people you'd trust with them.
 
-From then on, GitHub checks the folder every 30 minutes and publishes new, changed or deleted photos. To publish straight away, open the **Actions** tab → **Publish site** → **Run workflow**.
+<details>
+<summary>Prefer a private folder?</summary>
 
-Folders work exactly like the `photos/` folder: each folder inside the shared folder is a tab, folders inside those are albums, and photos loose in the shared folder go under **Other**. Only new or changed photos are downloaded, so a large folder stays quick. If a photo can't be read, the run's log on the Actions tab says which one.
+Instead of a link and API key, you can use a Google **service account** (a robot account the folder is shared with privately): in Google Cloud, create a service account under **IAM & Admin → Service accounts**, add a **JSON** key, share the Drive folder with the account's email as Viewer, and save the whole JSON file as a secret named `GDRIVE_SERVICE_ACCOUNT` (plus `GDRIVE_FOLDER` as above).
+</details>
 
 ## Settings
 
@@ -103,7 +106,7 @@ Edit `site.json` (you can do it on github.com with the pencil icon):
 
 - `order`: `"newest"` or `"oldest"` first.
 - `showCameraInfo`: show camera, lens and exposure under each photo in the viewer.
-- `googleDrive`: link to your Google Drive photo folder (see [Photos from Google Drive](#photos-from-google-drive)); leave empty to use only the `photos/` folder.
+- `googleDrive`: leave empty and use the hidden `GDRIVE_FOLDER` secret instead (see [Photos from Google Drive](#photos-from-google-drive)). A link here works too, but everyone can see it.
 - `hero`: the full-screen photo at the top. `"auto"` uses the newest wide photo from your first tab (Cars); put a file name (like `"miata-sunset.jpg"`) to choose one, a path to an image kept outside the photo folders (like `"hero/patels-garage.jpg"`) so it only appears at the top, or `"none"` for a plain title instead.
 - `heroFocus`: on phones the hero photo is cropped to a tall shape; this sets which part stays in view. `"center"`, `"left"`, `"right"`, or a position like `"70% 50%"` (70% across, halfway down).
 - `smoothScroll`: weighted, smooth mouse-wheel scrolling. Set to `false` for the browser's normal scrolling. Phones always use their own scrolling.

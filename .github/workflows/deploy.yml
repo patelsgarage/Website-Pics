@@ -27,6 +27,8 @@ jobs:
       changed: ${{ steps.seen.outputs.cache-hit != 'true' }}
       fingerprint: ${{ steps.drive.outputs.fingerprint }}
     env:
+      GDRIVE_FOLDER: ${{ secrets.GDRIVE_FOLDER }}
+      GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
       GDRIVE_SERVICE_ACCOUNT: ${{ secrets.GDRIVE_SERVICE_ACCOUNT }}
     steps:
       - uses: actions/checkout@v7

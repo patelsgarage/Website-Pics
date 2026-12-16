@@ -1,8 +1,11 @@
 """Read photos from a Google Drive folder.
 
-build.py uses this when site.json has "googleDrive" set to a folder link and
-the environment variable GDRIVE_SERVICE_ACCOUNT holds a Google service
-account key (on GitHub it's a repository secret; see README.md).
+build.py uses this when a folder link is set (the GDRIVE_FOLDER secret, or
+"googleDrive" in site.json) together with either:
+  - GDRIVE_API_KEY: a Google API key, for a folder shared as
+    "Anyone with the link can view" (the simple setup in README.md), or
+  - GDRIVE_SERVICE_ACCOUNT: a service account key, for a private folder
+    shared only with that account.
 
 Every build fetches only the list of files. A photo is downloaded only when
 it is new or has changed since the last build.
@@ -50,19 +53,31 @@ def _safe(name: str) -> str:
 
 
 class Drive:
-    def __init__(self, service_account_json: str):
-        from google.auth.transport.requests import AuthorizedSession
-        from google.oauth2 import service_account
+    def __init__(self, api_key: str | None = None, service_account_json: str | None = None):
+        if service_account_json:
+            from google.auth.transport.requests import AuthorizedSession
+            from google.oauth2 import service_account
 
-        try:
-            info = json.loads(service_account_json)
-        except json.JSONDecodeError:
-            raise DriveError("GDRIVE_SERVICE_ACCOUNT isn't valid JSON: paste the whole key file, including the { }.")
-        self.email = info.get("client_email", "the service account")
-        creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
-        self.session = AuthorizedSession(creds)
+            try:
+                info = json.loads(service_account_json)
+            except json.JSONDecodeError:
+                raise DriveError("GDRIVE_SERVICE_ACCOUNT isn't valid JSON: paste the whole key file, including the { }.")
+            email = info.get("client_email", "the service account")
+            creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
+            self.session = AuthorizedSession(creds)
+            self.params: dict = {}
+            self.access = f"shared with {email} (Viewer)"
+        elif api_key:
+            import requests
+
+            self.session = requests.Session()
+            self.params = {"key": api_key}
+            self.access = 'shared as "Anyone with the link" (Viewer)'
+        else:
+            raise DriveError("No Google API key (GDRIVE_API_KEY) or service account (GDRIVE_SERVICE_ACCOUNT) was given.")
 
     def _get(self, url: str, params: dict, stream: bool = False):
+        params = {**params, **self.params}
         for attempt in range(6):
             r = self.session.get(url, params=params, stream=stream, timeout=180)
             busy = r.status_code in (429, 500, 502, 503, 504) or (
@@ -71,10 +86,13 @@ class Drive:
             if busy and attempt < 5:
                 time.sleep(2 ** attempt)
                 continue
+            if r.status_code == 400 and "API key not valid" in r.text:
+                raise DriveError("Google says the API key isn't valid. Copy it again into the GDRIVE_API_KEY secret.")
             if r.status_code in (403, 404):
                 raise DriveError(
-                    f"Google Drive refused access ({r.status_code}). Make sure the folder is shared with "
-                    f"{self.email} (Viewer) and that the Google Drive API is enabled for its project."
+                    f"Google Drive refused access ({r.status_code}). Check that the folder is {self.access}, "
+                    "that the Google Drive API is turned on in your Google Cloud project, and that the key "
+                    "is allowed to use it."
                 )
             r.raise_for_status()
             return r
