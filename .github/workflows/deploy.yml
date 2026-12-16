@@ -1,0 +1,56 @@
+# Rebuilds and publishes the site every time something is pushed to main
+# (including photos uploaded through the GitHub website).
+name: Publish site
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install image tools
+        run: pip install -r requirements.txt
+
+      # Keeps resized images between runs so only new photos get processed.
+      - name: Restore processed images
+        uses: actions/cache@v6
+        with:
+          path: .cache
+          key: photos-${{ hashFiles('photos/**', 'build.py') }}
+          restore-keys: photos-
+
+      - name: Build site
+        run: python build.py
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

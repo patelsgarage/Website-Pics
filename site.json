@@ -1,0 +1,10 @@
+{
+  "title": "Patel’s Garage",
+  "tagline": "",
+  "footer": "",
+  "order": "newest",
+  "showCameraInfo": true,
+  "hero": "auto",
+  "heroFocus": "center",
+  "smoothScroll": true
+}

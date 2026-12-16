@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""Build the photo site.
+
+Reads every image under photos/, makes a web-sized copy and a thumbnail of
+each, works out which year it belongs to, and writes the finished site to
+dist/.  GitHub Actions runs this on every push; you can also run it locally:
+
+    pip install -r requirements.txt
+    python3 build.py
+    open dist/index.html
+
+How the year is chosen, in order:
+  1. a 4-digit folder name in the path      photos/2024/beach.jpg
+  2. the date the camera saved in the photo  (EXIF "date taken")
+  3. a date in the file name                 IMG_20240512_101500.jpg
+  4. otherwise the photo goes under "Undated"
+
+Any other folder becomes an album:          photos/2024/Tokyo/img.jpg
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from datetime import datetime
+from fractions import Fraction
+from pathlib import Path
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+try:  # HEIC/HEIF support (iPhone photos)
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+    HEIF = True
+except ImportError:
+    HEIF = False
+
+ROOT = Path(__file__).resolve().parent
+EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".heic", ".heif", ".avif"}
+
+LARGE = 2048          # long edge of the full-screen version, px
+THUMB_H = 600         # height of grid thumbnails, px
+THUMB_MAX_W = 1800    # cap for very wide panoramas
+QUALITY_LARGE = 82
+QUALITY_THUMB = 76
+HERO = 3200           # long edge of the full-screen photo at the top of the page
+QUALITY_HERO = 80
+
+# Pillow refuses images over ~180 megapixels as a safety measure against
+# malicious files. These are your own photos (100 MP cameras, stitched
+# panoramas), so allow up to 1 gigapixel.
+Image.MAX_IMAGE_PIXELS = 1_000_000_000
+# Bump this when the sizes/quality above change so cached images are rebuilt.
+CACHE_VERSION = f"v1-{LARGE}-{THUMB_H}-{THUMB_MAX_W}-{QUALITY_LARGE}-{QUALITY_THUMB}"
+
+DEFAULT_CONFIG = {
+    "title": "Photos",
+    "tagline": "",
+    "footer": "",
+    "order": "newest",        # "newest" or "oldest" first
+    "showCameraInfo": True,   # camera, lens and exposure in the photo viewer
+    "hero": "auto",           # "auto", a photo's file name, or "none"
+    "heroFocus": "center",    # part of the hero photo kept in view on narrow screens: "left", "right", "70% 50%"...
+    "smoothScroll": True,     # weighted, smooth mouse-wheel scrolling
+}
+
+YEAR_RE = re.compile(r"^(18|19|20)\d{2}$")
+NAME_DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
+
+
+# --------------------------------------------------------------------------- #
+# EXIF helpers
+# --------------------------------------------------------------------------- #
+EXIF_IFD = 0x8769
+TAG_DATETIME = 0x0132
+TAG_MAKE = 0x010F
+TAG_MODEL = 0x0110
+TAG_DATETIME_ORIGINAL = 0x9003
+TAG_EXPOSURE = 0x829A
+TAG_FNUMBER = 0x829D
+TAG_ISO = 0x8827
+TAG_FOCAL = 0x920A
+TAG_LENS = 0xA434
+
+
+def _parse_exif_date(value) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip().rstrip("\x00")
+    for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y:%m:%d"):
+        try:
+            return datetime.strptime(text[:19], fmt).isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _num(value) -> float | None:
+    try:
+        if isinstance(value, tuple) and len(value) == 2:
+            return value[0] / value[1] if value[1] else None
+        return float(value)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def read_exif(im: Image.Image) -> tuple[str | None, str | None]:
+    """Return (date taken as ISO string, camera summary)."""
+    try:
+        exif = im.getexif()
+    except Exception:
+        return None, None
+    try:
+        sub = exif.get_ifd(EXIF_IFD)
+    except Exception:
+        sub = {}
+
+    taken = _parse_exif_date(sub.get(TAG_DATETIME_ORIGINAL)) or _parse_exif_date(exif.get(TAG_DATETIME))
+
+    parts = []
+    make = str(exif.get(TAG_MAKE) or "").strip().rstrip("\x00")
+    model = str(exif.get(TAG_MODEL) or "").strip().rstrip("\x00")
+    if model:
+        # "Canon Canon EOS R5" -> "Canon EOS R5"
+        first = make.split(" ")[0] if make else ""
+        if first and not model.lower().startswith(first.lower()):
+            model = f"{first.title() if first.isupper() and len(first) > 3 else first} {model}"
+        parts.append(model)
+    lens = str(sub.get(TAG_LENS) or "").strip().rstrip("\x00")
+    if lens and lens.lower() not in model.lower():
+        parts.append(lens)
+    focal = _num(sub.get(TAG_FOCAL))
+    if focal:
+        parts.append(f"{focal:g}mm")
+    fnum = _num(sub.get(TAG_FNUMBER))
+    if fnum:
+        parts.append(f"ƒ/{fnum:.1f}".replace(".0", ""))
+    exposure = _num(sub.get(TAG_EXPOSURE))
+    if exposure:
+        if exposure < 1:
+            frac = Fraction(exposure).limit_denominator(16000)
+            parts.append(f"1/{round(frac.denominator / frac.numerator)}s")
+        else:
+            parts.append(f"{exposure:g}s")
+    iso = sub.get(TAG_ISO)
+    if isinstance(iso, tuple):
+        iso = iso[0] if iso else None
+    if iso:
+        parts.append(f"ISO {iso}")
+    return taken, (" · ".join(parts) or None)
+
+
+# --------------------------------------------------------------------------- #
+# Image processing (runs in worker processes)
+# --------------------------------------------------------------------------- #
+def load_image(src: str, min_size: int):
+    """Open a photo upright, in RGB(A). Returns (image, icc_profile, date_taken, camera)."""
+    with Image.open(src) as im:
+        taken, camera = read_exif(im)
+        icc = im.info.get("icc_profile")
+        if im.format == "JPEG":
+            im.draft("RGB", (min_size, min_size))  # decode big JPEGs at reduced size: much faster
+        im = ImageOps.exif_transpose(im)
+        if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+            im = im.convert("RGBA")
+        elif im.mode != "RGB":
+            if im.mode == "CMYK":
+                icc = None  # the CMYK profile no longer applies after conversion
+            im = im.convert("RGB")
+        im.load()
+    return im, icc, taken, camera
+
+
+def process_image(src: str, key: str, img_dir: str) -> dict:
+    large, icc, taken, camera = load_image(src, LARGE)
+    large.thumbnail((LARGE, LARGE), Image.Resampling.LANCZOS)
+
+    th = min(THUMB_H, large.height)
+    tw = max(1, round(large.width * th / large.height))
+    if tw > THUMB_MAX_W:
+        tw = THUMB_MAX_W
+        th = max(1, round(large.height * tw / large.width))
+    thumb = large.resize((tw, th), Image.Resampling.LANCZOS)
+
+    r, g, b = thumb.convert("RGB").resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))[:3]
+
+    out = Path(img_dir)
+    # Only the pixels and colour profile are saved: EXIF (incl. GPS location) is dropped.
+    large.save(out / f"{key}-l.webp", "WEBP", quality=QUALITY_LARGE, method=5, icc_profile=icc or b"")
+    thumb.save(out / f"{key}-t.webp", "WEBP", quality=QUALITY_THUMB, method=5, icc_profile=icc or b"")
+
+    return {
+        "w": large.width,
+        "h": large.height,
+        "tw": tw,
+        "th": th,
+        "color": f"#{r:02x}{g:02x}{b:02x}",
+        "taken": taken,
+        "camera": camera,
+    }
+
+
+def make_hero(src: str, dest: Path) -> None:
+    """A bigger, sharper copy of the one photo used full-screen at the top of the page."""
+    im, icc, _, _ = load_image(src, HERO)
+    im.thumbnail((HERO, HERO), Image.Resampling.LANCZOS)
+    im.save(dest, "WEBP", quality=QUALITY_HERO, method=5, icc_profile=icc or b"")
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def file_key(path: Path) -> str:
+    h = hashlib.sha1(CACHE_VERSION.encode())
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def slugify(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s or "photo"
+
+
+def date_from_name(name: str) -> str | None:
+    m = NAME_DATE_RE.search(name)
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        return None
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    path = ROOT / "site.json"
+    if path.exists():
+        try:
+            cfg.update(json.loads(path.read_text(encoding="utf-8")))
+        except json.JSONDecodeError as e:
+            sys.exit(f"site.json is not valid JSON: {e}")
+    return cfg
+
+
+def find_photos(photo_dir: Path) -> list[Path]:
+    found = []
+    for p in photo_dir.rglob("*"):
+        rel = p.relative_to(photo_dir)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if p.is_file() and p.suffix.lower() in EXTS:
+            found.append(p)
+    return sorted(found, key=lambda p: str(p.relative_to(photo_dir)).lower())
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--photos", default=str(ROOT / "photos"), help="folder of original photos")
+    ap.add_argument("--out", default=str(ROOT / "dist"), help="where to write the site")
+    ap.add_argument("--cache", default=str(ROOT / ".cache"), help="where processed images are kept between builds")
+    args = ap.parse_args()
+
+    photo_dir, out_dir, cache_dir = Path(args.photos), Path(args.out), Path(args.cache)
+    img_cache = cache_dir / "img"
+    img_cache.mkdir(parents=True, exist_ok=True)
+    photo_dir.mkdir(parents=True, exist_ok=True)
+    cfg = load_config()
+    newest_first = str(cfg.get("order", "newest")).lower() != "oldest"
+
+    meta_path = cache_dir / "meta.json"
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        meta = {}
+
+    files = find_photos(photo_dir)
+    heic = [f for f in files if f.suffix.lower() in (".heic", ".heif")]
+    if heic and not HEIF:
+        print(f"! {len(heic)} HEIC photo(s) skipped: run `pip install pillow-heif` to include them.")
+        files = [f for f in files if f not in heic]
+
+    keys = {f: file_key(f) for f in files}
+
+    def cached(k: str) -> bool:
+        return k in meta and (img_cache / f"{k}-l.webp").exists() and (img_cache / f"{k}-t.webp").exists()
+
+    todo = {}
+    for f, k in keys.items():
+        if not cached(k) and k not in todo.values():
+            todo[f] = k
+    print(f"{len(files)} photos found, {len(files) - len(todo)} already processed, {len(todo)} to process.")
+
+    failed = set()
+    if todo:
+        workers = max(1, min(len(todo), os.cpu_count() or 2))
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            jobs = {pool.submit(process_image, str(f), k, str(img_cache)): f for f, k in todo.items()}
+            for i, job in enumerate(as_completed(jobs), 1):
+                f = jobs[job]
+                rel = f.relative_to(photo_dir)
+                try:
+                    meta[todo[f]] = job.result()
+                    print(f"  [{i}/{len(todo)}] {rel}")
+                except Exception as e:  # unreadable / corrupt file: skip it, keep going
+                    failed.add(f)
+                    reason = "not a readable image" if isinstance(e, UnidentifiedImageError) else e
+                    print(f"! skipped {rel}: {reason}")
+
+    # ----- organise into years and albums -------------------------------- #
+    used_ids: set[str] = set()
+    sources: dict[str, tuple[Path, str]] = {}
+    years: dict[str, dict[str, list]] = {}
+    for f in files:
+        k = keys[f]
+        if f in failed or k not in meta:
+            continue
+        m = meta[k]
+        rel = f.relative_to(photo_dir)
+        folders = list(rel.parts[:-1])
+
+        year = next((p for p in folders if YEAR_RE.match(p)), None)
+        album_parts = [p for p in folders if p != year]
+        album = " / ".join(p.replace("_", " ") for p in album_parts) or None
+        date = m.get("taken") or date_from_name(f.stem)
+        if year is None and date:
+            year = date[:4]
+        year = year or "undated"
+
+        pid = slugify(f.stem)
+        base, n = pid, 2
+        while pid in used_ids:
+            pid, n = f"{base}-{n}", n + 1
+        used_ids.add(pid)
+        sources[pid] = (f, k)
+
+        photo = {
+            "id": pid,
+            "name": f.stem,
+            "src": f"img/{k}-l.webp",
+            "thumb": f"img/{k}-t.webp",
+            "w": m["w"],
+            "h": m["h"],
+            "color": m["color"],
+            "date": date,
+        }
+        if cfg.get("showCameraInfo") and m.get("camera"):
+            photo["camera"] = m["camera"]
+        years.setdefault(year, {}).setdefault(album or "", []).append(photo)
+
+    def sort_photos(photos):
+        # dated photos in the chosen order, then undated ones by file name
+        dated = sorted((p for p in photos if p["date"]), key=lambda p: (p["date"], p["name"].lower()), reverse=newest_first)
+        undated = sorted((p for p in photos if not p["date"]), key=lambda p: p["name"].lower())
+        return dated + undated
+
+    out_years = []
+    year_keys = sorted((y for y in years if y != "undated"), reverse=newest_first)
+    if "undated" in years:
+        year_keys.append("undated")
+    for y in year_keys:
+        albums = years[y]
+        groups = []
+        if "" in albums:
+            groups.append({"name": None, "photos": sort_photos(albums[""])})
+        named = []
+        for name, photos in albums.items():
+            if name:
+                ps = sort_photos(photos)
+                dates = [p["date"] for p in ps if p["date"]]
+                anchor = (max(dates) if newest_first else min(dates)) if dates else None
+                named.append((anchor, name, ps))
+        dated_albums = sorted((a for a in named if a[0]), key=lambda a: a[0], reverse=newest_first)
+        undated_albums = sorted((a for a in named if not a[0]), key=lambda a: a[1].lower())
+        groups += [{"name": n, "photos": ps} for _, n, ps in dated_albums + undated_albums]
+        out_years.append({
+            "key": y,
+            "label": "Undated" if y == "undated" else y,
+            "count": sum(len(g["photos"]) for g in groups),
+            "albums": groups,
+        })
+
+    total = sum(y["count"] for y in out_years)
+    ordered = [p for y in out_years for g in y["albums"] for p in g["photos"]]
+
+    # ----- the full-screen photo at the top of the page ------------------- #
+    hero = None
+    choice = cfg.get("hero", "auto")
+    choice = "none" if choice is False or choice is None else str(choice).strip()
+    if ordered and choice.lower() not in ("none", "off", "false", ""):
+        if choice.lower() == "auto":
+            # newest landscape photo, else the newest photo of any shape
+            hero = next((p for p in ordered if p["w"] / p["h"] >= 1.25), ordered[0])
+        else:
+            want = choice.lower().replace("\\", "/").strip("/")
+            for p in ordered:
+                f = sources[p["id"]][0]
+                names = {str(f.relative_to(photo_dir)).replace(os.sep, "/").lower(), f.name.lower(), f.stem.lower()}
+                if want in names:
+                    hero = p
+                    break
+            if hero is None:
+                print(f'! site.json "hero": no photo called "{choice}", using the newest one instead.')
+                hero = next((p for p in ordered if p["w"] / p["h"] >= 1.25), ordered[0])
+    hero_file = None
+    if hero:
+        f, k = sources[hero["id"]]
+        hero_file = img_cache / f"{k}-h.webp"
+        if not hero_file.exists():
+            make_hero(str(f), hero_file)
+
+    # ----- write dist/ ---------------------------------------------------- #
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    shutil.copytree(ROOT / "site", out_dir)
+    (out_dir / "img").mkdir(exist_ok=True)
+    for y in out_years:
+        for g in y["albums"]:
+            for p in g["photos"]:
+                for rel in (p["src"], p["thumb"]):
+                    shutil.copy2(img_cache / Path(rel).name, out_dir / rel)
+    if hero_file:
+        shutil.copy2(hero_file, out_dir / "img" / hero_file.name)
+
+    title = str(cfg.get("title") or "Photos")
+    tagline = str(cfg.get("tagline") or "")
+    footer = str(cfg.get("footer") or f"© {datetime.now().year} {title}")
+    data = {
+        "title": title,
+        "years": out_years,
+        "total": total,
+        "smoothScroll": bool(cfg.get("smoothScroll", True)),
+    }
+    if hero_file:
+        src = f"img/{hero_file.name}"
+        focus = str(cfg.get("heroFocus") or "center").strip()
+        if not re.fullmatch(r"[a-z0-9 .%-]{1,40}", focus.lower()):
+            focus = "center"
+        hero_media = (
+            f'<div class="hero-media"><img src="{src}" alt="" fetchpriority="high" '
+            f'width="{hero["w"]}" height="{hero["h"]}" style="object-position:{focus}"></div>'
+        )
+        preload = f'<link rel="preload" as="image" href="{src}" fetchpriority="high">'
+        years_num = sorted(int(y["key"]) for y in out_years if y["key"].isdigit())
+        span = ""
+        if years_num:
+            span = str(years_num[0]) if years_num[0] == years_num[-1] else f"{years_num[0]}\u2013{years_num[-1]}"
+        hero_meta = " \u00b7 ".join(x for x in (f"{total} photo{'s' if total != 1 else ''}", span) if x)
+        masthead_class = f' is-hero" style="--hero-color:{hero["color"]}'
+    else:
+        hero_media = preload = hero_meta = masthead_class = ""
+    data_json = json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
+    page = (out_dir / "index.html").read_text(encoding="utf-8")
+    page = (
+        page.replace("{{title}}", html.escape(title))
+        .replace("{{tagline}}", html.escape(tagline))
+        .replace("{{footer}}", html.escape(footer))
+        .replace("{{description}}", html.escape(tagline or f"{title} — photos by year"))
+        .replace("{{masthead_class}}", masthead_class)
+        .replace("{{hero_media}}", hero_media)
+        .replace("{{hero_meta}}", html.escape(hero_meta))
+        .replace("{{preload}}", preload)
+        .replace("{{data}}", data_json)
+    )
+    (out_dir / "index.html").write_text(page, encoding="utf-8")
+
+    # ----- tidy the cache: forget photos that were deleted ---------------- #
+    live = set(keys.values())
+    meta = {k: v for k, v in meta.items() if k in live}
+    meta_path.write_text(json.dumps(meta))
+    for f in img_cache.glob("*.webp"):
+        if f.name.split("-")[0] not in live or (f.name.endswith("-h.webp") and f != hero_file):
+            f.unlink()
+
+    summary = ", ".join(f"{y['label']}: {y['count']}" for y in out_years) or "no photos yet"
+    print(f"Built {out_dir} with {total} photos ({summary}).")
+    if failed:
+        print(f"! {len(failed)} photo(s) could not be read and were left out.")
+
+
+if __name__ == "__main__":
+    main()
